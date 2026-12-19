@@ -134,19 +134,22 @@ static ABI uint64_t guest_process_time(void) { runtime_time_trace(TT_PROC_US); r
 static ABI uint64_t guest_process_time_counter(void) { runtime_time_trace(TT_PROC_NS); return process_time_counter(); }
 static uint64_t tsc_hz;
 static ABI uint64_t tsc_frequency(void) {
-    if (!tsc_hz) {
+    uint64_t hz=__atomic_load_n(&tsc_hz,__ATOMIC_ACQUIRE);
+    if (!hz) {
         struct timespec a,b,nap={0,20000000};
         clock_gettime(CLOCK_MONOTONIC,&a); uint64_t t0=__rdtsc();
 #ifdef _WIN32
         (void)nap; compat_sleep_ns(20000000);
 #else
-        nanosleep(&nap,NULL);
+        while (nanosleep(&nap,&nap) && errno==EINTR) {}
 #endif
         clock_gettime(CLOCK_MONOTONIC,&b); uint64_t t1=__rdtsc();
-        uint64_t ns=(uint64_t)(b.tv_sec-a.tv_sec)*1000000000+(uint64_t)(b.tv_nsec-a.tv_nsec);
-        tsc_hz=(t1-t0)*1000000000/(ns ? ns : 1);
+        uint64_t ns=(uint64_t)(b.tv_sec-a.tv_sec)*1000000000u+(uint64_t)(b.tv_nsec-a.tv_nsec);
+        hz=(uint64_t)((__uint128_t)(t1-t0)*1000000000u/(ns ? ns : 1));
+        if (!hz) hz=1000000000u;
+        __atomic_store_n(&tsc_hz,hz,__ATOMIC_RELEASE);
     }
-    return tsc_hz;
+    return hz;
 }
 static ABI uint64_t guest_tsc_frequency(void) { runtime_time_trace(TT_TSC_FREQ); return tsc_frequency(); }
 /* Shared with the GPU library so flip/label timestamps use the guest's clock. */

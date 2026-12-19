@@ -222,7 +222,10 @@ def main():
         except OSError as error:
             print(f'Save backup failed, starting anyway: {error}', flush=True)
         this = ['--run'] if getattr(sys, 'frozen', False) else [str(Path(__file__).resolve())]
-        restart = [sys.executable, *this, '--after', str(os.getpid()), *args]
+        # On Linux runtime_restart() replaces the runtime via exec while this parent run.py stays
+        # blocked in subprocess.run(); passing --after <this pid> would wait 30 s for ourselves.
+        after = ['--after', str(os.getpid())] if WINDOWS else []
+        restart = [sys.executable, *this, *after, *args]
         env['GOW3_RESTART_COMMAND'] = subprocess.list2cmdline(restart) if WINDOWS else shlex.join(restart)
         command = [str(probe), str(out / 'boot-linked.bin'), '--content-profile', str(out / 'content.bin'),
                    '--patches', str(out / 'patches.bin'), '--app0', str(game),

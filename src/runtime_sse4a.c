@@ -2,14 +2,17 @@
  *
  * The PS4's Jaguar CPU has SSE4a and the port runs the game's code natively: an EXTRQ/INSERTQ
  * stops an Intel CPU with an illegal instruction, and the fault handler emulates it here. */
+#define _GNU_SOURCE
 #include "runtime.h"
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <ucontext.h>
 #endif
 
 /* Decoded INSERTQ/EXTRQ at `at`: 0 when not one. */
 typedef struct { int insert, reg_form, dst, src, len, idx, size; } Sse4a;
-static __attribute__((unused)) int decode(const unsigned char *at, Sse4a *out) {  /* used by the Windows emulator only */
+static int decode(const unsigned char *at, Sse4a *out) {
     int p = 0, rex = 0;
     if (at[p] != 0x66 && at[p] != 0xf2) return 0;
     out->insert = at[p++] == 0xf2;
@@ -58,6 +61,39 @@ int runtime_sse4a_emulate(void *context_record) {
     xmm[op.dst].Low = dst;
     xmm[op.dst].High = 0; /* as AMD hardware leaves it (documented undefined) */
     c->Rip += (DWORD64)op.size;
+    return 1;
+}
+#else
+/* Emulates EXTRQ/INSERTQ at the faulting instruction (Linux ucontext_t XMM registers). */
+int runtime_sse4a_emulate(void *context_record) {
+    ucontext_t *uc = context_record;
+    if (!uc || !uc->uc_mcontext.fpregs) return 0;
+    const unsigned char *at = (const unsigned char *)(uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+    Sse4a op;
+    if (!decode(at, &op)) return 0;
+    struct _libc_xmmreg *xmm = uc->uc_mcontext.fpregs->_xmm;
+    uint64_t dst = (uint64_t)xmm[op.dst].element[0] | ((uint64_t)xmm[op.dst].element[1] << 32);
+    uint64_t src_lo = (uint64_t)xmm[op.src].element[0] | ((uint64_t)xmm[op.src].element[1] << 32);
+    uint64_t src_hi = (uint64_t)xmm[op.src].element[2] | ((uint64_t)xmm[op.src].element[3] << 32);
+    int len = op.len, idx = op.idx;
+    if (op.reg_form) {
+        const uint64_t control = op.insert ? src_hi : src_lo;
+        len = (int)(control & 63);
+        idx = (int)((control >> 8) & 63);
+    }
+    const unsigned bits = len ? (unsigned)len : 64u;
+    const uint64_t mask = bits == 64 ? ~0ull : ((1ull << bits) - 1);
+    if (op.insert) {
+        const uint64_t field = src_lo & mask;
+        dst = (dst & ~(mask << idx)) | (field << idx);
+    } else {
+        dst = (dst >> idx) & mask;
+    }
+    xmm[op.dst].element[0] = (uint32_t)dst;
+    xmm[op.dst].element[1] = (uint32_t)(dst >> 32);
+    xmm[op.dst].element[2] = 0; /* as AMD hardware leaves it (documented undefined) */
+    xmm[op.dst].element[3] = 0;
+    uc->uc_mcontext.gregs[REG_RIP] += op.size;
     return 1;
 }
 #endif

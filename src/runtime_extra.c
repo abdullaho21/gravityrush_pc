@@ -21,6 +21,7 @@
 #include <unistd.h>
 #include <sys/syscall.h>
 #include <sys/stat.h>
+#include <sys/random.h>
 #endif
 
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
@@ -62,7 +63,16 @@ static ABI int32_t ef_create(EventFlag **out, const char *name, uint32_t attr, u
     EventFlag *f=calloc(1,sizeof(*f));
     if (!f) return ERR(E_NOMEM);
     f->magic=EF_MAGIC; f->attr=attr; f->bits=init;
-    pthread_mutex_init(&f->lock,NULL); pthread_cond_init(&f->cond,NULL);
+    pthread_mutex_init(&f->lock,NULL);
+#ifdef _WIN32
+    pthread_cond_init(&f->cond,NULL);
+#else
+    pthread_condattr_t cattr;
+    pthread_condattr_init(&cattr);
+    pthread_condattr_setclock(&cattr,CLOCK_MONOTONIC);
+    pthread_cond_init(&f->cond,&cattr);
+    pthread_condattr_destroy(&cattr);
+#endif
     if (name) snprintf(f->name,sizeof(f->name),"%s",name);
     *out=f; ++flags_created;
     return 0;
@@ -125,8 +135,14 @@ static ABI int32_t ef_wait(EventFlag *handle, uint64_t bits, uint32_t mode, uint
     pthread_mutex_lock(&f->lock);
     if (!(f->attr & EF_ATTR_MULTI) && f->waiters) { pthread_mutex_unlock(&f->lock); return ERR(1); }
     struct timespec deadline;
+    const clockid_t ef_clk=
+#ifdef _WIN32
+        CLOCK_REALTIME;
+#else
+        CLOCK_MONOTONIC;
+#endif
     if (timeout_us) {
-        clock_gettime(CLOCK_REALTIME,&deadline);
+        clock_gettime(ef_clk,&deadline);
         uint64_t ns=(uint64_t)deadline.tv_nsec+(uint64_t)*timeout_us*1000u;
         deadline.tv_sec+=(time_t)(ns/1000000000u); deadline.tv_nsec=(long)(ns%1000000000u);
     }
@@ -142,7 +158,15 @@ static ABI int32_t ef_wait(EventFlag *handle, uint64_t bits, uint32_t mode, uint
         } else pthread_cond_wait(&f->cond,&f->lock);
     }
     --f->waiters;
-    if (!r) ef_consume(f,bits,mode,result);
+    if (!r) {
+        ef_consume(f,bits,mode,result);
+        if (timeout_us) {
+            struct timespec now;
+            clock_gettime(ef_clk,&now);
+            int64_t rem_ns=(int64_t)(deadline.tv_sec-now.tv_sec)*1000000000ll+(int64_t)(deadline.tv_nsec-now.tv_nsec);
+            *timeout_us=rem_ns>0 ? (uint32_t)(rem_ns/1000ll) : 0;
+        }
+    }
     else if (result) *result=f->bits;
     pthread_mutex_unlock(&f->lock);
     return r;
@@ -195,7 +219,7 @@ static ABI int32_t prt_aperture(int index, void **address, uint64_t *size) {
     return 0;
 }
 static ABI int32_t kernel_nanosleep(const struct timespec *request, struct timespec *remain) {
-    if (!request) return ERR(E_INVAL);
+    if (!request || request->tv_sec<0 || request->tv_nsec<0 || request->tv_nsec>=1000000000) return ERR(E_INVAL);
 #ifdef _WIN32
     compat_sleep_ns((uint64_t)request->tv_sec*1000000000u+(uint64_t)request->tv_nsec);
 #else
@@ -244,13 +268,19 @@ static ABI int32_t random_number(void *buffer, uint64_t size) {
     runtime_time_trace(TT_RANDOM);
     if (!buffer || size>64) return (int32_t)0x817C0016; /* SCE_RANDOM_ERROR_INVALID */
     unsigned char *p=buffer;
-    for (uint64_t i=0;i<size;++i) {
 #ifdef _WIN32
-        unsigned v; rand_s(&v); p[i]=(unsigned char)v;
+    for (uint64_t i=0;i<size;++i) { unsigned v; rand_s(&v); p[i]=(unsigned char)v; }
 #else
-        p[i]=(unsigned char)random();
-#endif
+    size_t done=0;
+    while (done<(size_t)size) {
+        ssize_t n=getrandom(p+done,(size_t)size-done,0);
+        if (n>0) done+=(size_t)n;
+        else if (errno!=EINTR) {
+            for (;done<(size_t)size;++done) p[done]=(unsigned char)rand();
+            break;
+        }
     }
+#endif
     return 0;
 }
 

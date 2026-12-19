@@ -725,7 +725,14 @@ static uint32_t host_buttons(void) {
     if (g) for (size_t i=0;i<pad_map.count;++i)
         if (SDL_GetGamepadButton(g,(SDL_GamepadButton)pad_map.entries[i].source)) buttons|=pad_map.entries[i].ps;
     const bool *k=SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetKeyboardState(NULL) : NULL;
-    if (k) for (size_t i=0;i<key_map.count;++i) if (k[key_map.entries[i].source]) buttons|=key_map.entries[i].ps;
+    if (k) {
+        const SDL_MouseButtonFlags mouse_held=SDL_GetMouseFocus() ? SDL_GetMouseState(NULL,NULL) : 0;
+        for (size_t i=0;i<key_map.count;++i) {
+            const int source=key_map.entries[i].source;
+            const bool held=source>=MOUSE_SOURCE ? (mouse_held & mouse_names[source-MOUSE_SOURCE].mask)!=0 : k[source];
+            if (held) buttons|=key_map.entries[i].ps;
+        }
+    }
     return buttons;
 }
 /* Buttons for the port's save list (sceSaveDataDialog), polled by the overlay every frame while

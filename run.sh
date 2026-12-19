@@ -60,10 +60,10 @@ if [[ -z ${GOW3_PREBUILT:-} && -d fsr4_shaders ]] && command -v spirv-cross >/de
     bash tools/fsr4_optimize.sh || echo 'FSR 4: optimized post passes not built' >&2
 fi
 if [[ -n ${GOW3_PREBUILT:-} ]]; then
-    probe=${GOW3_PROBE:-bin/gow3-probe}
+    probe=${GOW3_PROBE:-out/gravityrush-runtime}
 else
     bash build.sh
-    probe=out/gow3-probe
+    probe=out/gravityrush-runtime
 fi
 probe_args=("$out/boot-linked.bin" --content-profile "$out/content.bin" --patches "$out/patches.bin" --app0 "$game" --user "${GOW3_USER_DIR:-$data/user}" --timeout "${GOW3_TIMEOUT:-0}" "$@")
 if [[ -n ${mod_game:-} ]]; then
