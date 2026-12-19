@@ -68,14 +68,17 @@ RUN fetch sdl3 https://github.com/libsdl-org/SDL release-3.4.20 f00dc919ca35b975
     && cmake --build /deps/sdl3/build && cmake --install /deps/sdl3/build >/dev/null \
     && rm -rf /deps/*
 
-# FFmpeg, shared: its own decoders, demuxers and parsers only (LGPL; no external codec libraries,
-# no encoders, muxers, devices, filters, network or programs). zlib is for the PNG decoder.
+# FFmpeg, shared: only the LGPL decoders, demuxers and parsers the port uses (H.264, MP3, AAC,
+# PCM, PNG; MP4/MOV, MPEG-PS, WAV, MP3). Cuts ~20 MiB of unused codecs from the release tarball.
 RUN fetch ffmpeg https://github.com/FFmpeg/FFmpeg n9.0.2 946fcce07b6dcd0331c8cc609192aeff5e1924f8 \
     && cd /deps/ffmpeg \
     && ./configure --prefix=/usr/local --cc=gcc-14 --enable-shared --disable-static --enable-pic \
            --disable-autodetect --enable-zlib --disable-programs --disable-doc --disable-debug \
-           --disable-avdevice --disable-avfilter --disable-network --disable-encoders --disable-muxers \
-           --disable-devices --disable-filters >/dev/null \
+           --disable-avdevice --disable-avfilter --disable-network --disable-everything \
+           --enable-decoder=h264,mp3,mp3float,aac,png,pcm_s16le,pcm_s16be,pcm_s24le,pcm_f32le,pcm_u8 \
+           --enable-demuxer=mov,mpegps,mpegts,wav,mp3,aac,h264,image2 \
+           --enable-parser=h264,mpegaudio,aac \
+           --enable-protocol=file >/dev/null \
     && make -j"$(nproc)" >/dev/null && make install >/dev/null \
     && grep -E '^(FFMPEG_CONFIGURATION|#define FFMPEG_CONFIGURATION)' config.h \
            | sed 's/^#define FFMPEG_CONFIGURATION/ffmpeg configured with:/' >> /usr/local/share/gravityrush-licenses/VERSIONS \

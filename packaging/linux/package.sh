@@ -28,6 +28,9 @@ objcopy --strip-debug out/gravityrush-runtime "$stage/out/gravityrush-runtime"
 objcopy --strip-debug out/gpu/libgow3gpu.so "$stage/out/gpu/libgow3gpu.so"
 # The shared libraries the two binaries need go next to libgow3gpu.so (SDL3, FFmpeg, xxHash).
 python3 packaging/linux/portable.py bundle "$stage"
+for lib in "$stage"/out/gpu/*.so*; do
+    [[ -f $lib && ! -L $lib ]] && objcopy --strip-debug "$lib" 2>/dev/null || true
+done
 cp -r scripts patches "$stage/"
 # No package unpacker in releases (as in the Windows package): players prepare the game folder.
 rm -f "$stage/scripts/pkg_extract.py" "$stage/scripts/pkg_keys.py"

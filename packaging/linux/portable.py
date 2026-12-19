@@ -28,6 +28,9 @@ GLIBC_MAX = (2, 39)
 # version of the system's GCC, so it is linked statically (GOW3_STATIC_CXX in gpu/CMakeLists.txt).
 GLIBC_LIBRARIES = {'libc.so.6', 'libm.so.6', 'libdl.so.2', 'libpthread.so.0', 'librt.so.1',
                    'ld-linux-x86-64.so.2'}
+# Bundling libstdc++ or libgcc_s next to libgow3gpu.so breaks host Mesa/RADV/NVIDIA Vulkan
+# drivers that expect a newer host C++/GCC runtime. Refuse to bundle them.
+FORBIDDEN_BUNDLE_LIBRARIES = {'libstdc++.so.6', 'libgcc_s.so.1'}
 SYSTEM_LIBRARIES = GLIBC_LIBRARIES | {'libvulkan.so.1', 'libX11.so.6', 'libfreetype.so.6', 'libz.so.1'}
 # Where bundled libraries go: next to libgow3gpu.so, where gravityrush-runtime already looks
 # (its RUNPATH is $ORIGIN/gpu).
@@ -144,6 +147,11 @@ def bundle(stage, search=()):
     while pending:
         path = pending.pop()
         for name in parse_dynamic(readelf('-dW', path)).needed:
+            if name in FORBIDDEN_BUNDLE_LIBRARIES:
+                raise SystemExit(
+                    f'portable.py: {path.name} dynamically depends on {name}; link it statically '
+                    f'(GOW3_STATIC_CXX=ON) so it cannot conflict with the host graphics driver'
+                )
             if name in SYSTEM_LIBRARIES or (folder / name).exists():
                 continue
             shutil.copyfile(locate(name, path, search), folder / name)
