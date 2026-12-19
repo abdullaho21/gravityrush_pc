@@ -60,7 +60,7 @@ static EventFlag *flag(void *handle) {
 static ABI int32_t ef_create(EventFlag **out, const char *name, uint32_t attr, uint64_t init, const void *param) {
     (void)param;
     if (!out) return ERR(E_INVAL);
-    EventFlag *f=calloc(1,sizeof(*f));
+    EventFlag *f=runtime_low_alloc(sizeof(*f));
     if (!f) return ERR(E_NOMEM);
     f->magic=EF_MAGIC; f->attr=attr; f->bits=init;
     pthread_mutex_init(&f->lock,NULL);

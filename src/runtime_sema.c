@@ -12,7 +12,7 @@
 typedef struct Waiter {
     int32_t need, result;
     int done;
-    pthread_cond_t event;
+    pthread_cond_t *event;
     struct Waiter *next;
 } Waiter;
 typedef struct Sema {
@@ -60,6 +60,24 @@ static ABI int32_t sem_create(uint32_t *out,const char *name,uint32_t attr,
     pthread_mutex_unlock(&lock);
     return 0;
 }
+static pthread_cond_t *thread_waiter_cond(void) {
+    static __thread pthread_cond_t cond;
+    static __thread int ready;
+    if (!ready) {
+        pthread_condattr_t attr;
+        host_check(pthread_condattr_init(&attr));
+        host_check(pthread_condattr_setclock(&attr,WAIT_CLOCK));
+        host_check(pthread_cond_init(&cond,&attr));
+        host_check(pthread_condattr_destroy(&attr));
+        ready=1;
+    }
+    return &cond;
+}
+static int sema_trace_enabled(void) {
+    static int trace=-1;
+    if (trace<0) trace=getenv("GOW3_TRACE_SEMA")!=NULL;
+    return trace;
+}
 static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block) {
     pthread_mutex_lock(&lock);
     Sema *s=find(id);
@@ -72,20 +90,15 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block) 
     else {
         /* Priority-ordered semaphores (attr 2) are served FIFO: there is no
            PS4 priority scheduler, host threads run at equal priority. */
-        if (getenv("GOW3_TRACE_SEMA")) fprintf(stderr,"Runtime: blocking wait on semaphore %u (need %d, count %d)\n",id,need,s->count); /* deadlock diagnosis */
-        Waiter w={.need=need};
-        pthread_condattr_t attr;
-        host_check(pthread_condattr_init(&attr));
-        host_check(pthread_condattr_setclock(&attr,WAIT_CLOCK));
-        host_check(pthread_cond_init(&w.event,&attr));
-        host_check(pthread_condattr_destroy(&attr));
+        if (sema_trace_enabled()) fprintf(stderr,"Runtime: blocking wait on semaphore %u (need %d, count %d)\n",id,need,s->count); /* deadlock diagnosis */
+        Waiter w={.need=need,.event=thread_waiter_cond()};
         Waiter **tail=&s->first;
         while (*tail) tail=&(*tail)->next;
         *tail=&w; ++s->active;
         uint64_t deadline=timeout ? now_ns()+(uint64_t)*timeout*1000 : 0;
         struct timespec end={.tv_sec=(time_t)(deadline/1000000000),.tv_nsec=(long)(deadline%1000000000)};
         while (!w.done) {
-            int e=timeout ? pthread_cond_timedwait(&w.event,&lock,&end) : pthread_cond_wait(&w.event,&lock);
+            int e=timeout ? pthread_cond_timedwait(w.event,&lock,&end) : pthread_cond_wait(w.event,&lock);
             if (e==ETIMEDOUT && !w.done) {
                 Waiter **p=&s->first;
                 while (*p!=&w) p=&(*p)->next;
@@ -98,7 +111,6 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block) 
             uint64_t now=now_ns();
             *timeout=result ? 0 : (uint32_t)(now>=deadline ? 0 : (deadline-now)/1000);
         }
-        host_check(pthread_cond_destroy(&w.event));
         if (!--s->active && s->deleted) free(s);
     }
     pthread_mutex_unlock(&lock);
@@ -119,7 +131,7 @@ static ABI int32_t sem_signal(uint32_t id,int32_t count) {
             Waiter *w=*p;
             if (w->need>s->count) { p=&w->next; continue; }
             s->count-=w->need; *p=w->next; w->done=1;
-            host_check(pthread_cond_signal(&w->event));
+            host_check(pthread_cond_signal(w->event));
         }
     }
     pthread_mutex_unlock(&lock);
@@ -130,7 +142,7 @@ static int32_t wake_all(Sema *s,int32_t result) {
     while (s->first) {
         Waiter *w=s->first; s->first=w->next;
         w->result=result; w->done=1; ++count;
-        host_check(pthread_cond_signal(&w->event));
+        host_check(pthread_cond_signal(w->event));
     }
     return count;
 }

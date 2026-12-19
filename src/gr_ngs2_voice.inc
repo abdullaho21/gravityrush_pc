@@ -85,6 +85,15 @@ static int gr_limiter_on = 1;
 
 static GrVoice gr_voices[GR_V_MAX];
 static size_t gr_voices_used;
+/* Compact 128-byte bitmask of slots with GR_VS_PLAYING set so gr_voice_render() skips idle slots
+ * instead of scanning 5.7 MiB of GrVoice structs every 5.33 ms. */
+static uint64_t gr_playing_mask[GR_V_MAX / 64];
+
+static void gr_playing_set(const GrVoice *v, int on) {
+    size_t idx = (size_t)(v - gr_voices);
+    if (on) gr_playing_mask[idx >> 6] |= UINT64_C(1) << (idx & 63u);
+    else gr_playing_mask[idx >> 6] &= ~(UINT64_C(1) << (idx & 63u));
+}
 
 /* Called with ngs2_lock held. */
 static GrVoice *gr_voice_find(uintptr_t handle, int create) {
@@ -122,6 +131,7 @@ static void gr_at9_reinit(GrVoice *v) {
 /* Stop / kill, and the end of a voice's data: not in use any more, queue dropped. */
 static void gr_voice_stop(GrVoice *v) {
     v->flags = 0; v->count = v->cur = v->repeat = 0; v->in_block = 0; v->ended = 0;
+    gr_playing_set(v, 0);
     if (v->at9 && v->at9_frames) gr_at9_reinit(v);
     gr_at9_block_start(v);
 }
@@ -286,7 +296,7 @@ static void gr_voice_control(uintptr_t handle, const Ngs2ParamHeader *param, int
             if (trace) printf("Runtime: NGS2 voice 0x%llx event %u (queued %u, ended %d)\n",
                               (unsigned long long)handle, event, v->count - v->cur, v->ended);
             switch (event) {
-            case GR_EV_PLAY: v->flags = GR_VS_IN_USE | GR_VS_PLAYING; break;
+            case GR_EV_PLAY: v->flags = GR_VS_IN_USE | GR_VS_PLAYING; gr_playing_set(v, 1); break;
             case GR_EV_STOP: case GR_EV_STOP_IMM: case GR_EV_KILL: gr_voice_stop(v); break;
             case GR_EV_PAUSE: if (v->flags) v->flags |= GR_VS_PAUSED; break;
             case GR_EV_RESUME: v->flags &= ~GR_VS_PAUSED; break;
@@ -340,9 +350,13 @@ static void gr_voice_render(float *out, uint32_t channels, uint32_t samples) {
     unsigned playing = 0, empty = 0, paused = 0, unmixed = 0, unmixed_type = 0;
     uint32_t outs = channels < 8 ? channels : 8;
     pthread_mutex_lock(&ngs2_lock);
-    for (size_t i = 0; i < GR_V_MAX; ++i) {
-        GrVoice *v = &gr_voices[i];
-        if (!v->handle || !v->sampler || !(v->flags & GR_VS_PLAYING)) continue;
+    for (size_t w = 0; w < GR_V_MAX / 64; ++w) {
+        uint64_t bits = gr_playing_mask[w];
+        while (bits) {
+            unsigned bit = (unsigned)__builtin_ctzll(bits);
+            bits &= bits - 1;
+            GrVoice *v = &gr_voices[(w << 6) | bit];
+            if (!v->handle || !v->sampler || !(v->flags & GR_VS_PLAYING)) continue;
         if (v->flags & GR_VS_PAUSED) { ++paused; continue; }
         if (v->cur >= v->count) {             /* nothing queued */
             if (v->ended) gr_voice_stop(v);
@@ -393,6 +407,7 @@ static void gr_voice_render(float *out, uint32_t channels, uint32_t samples) {
         if (v->cur >= v->count) {
             if (v->ended) gr_voice_stop(v);
             else v->flags |= GR_VS_EMPTY;
+        }
         }
     }
     float threshold = gr_limiter_threshold < 1.0f ? gr_limiter_threshold : 1.0f;

@@ -80,7 +80,10 @@ static ABI int32_t videodec_create(const ConfigInfo *config, const ResourceInfo 
     d->packet=av_packet_alloc();
     d->frame=av_frame_alloc();
     d->nv12=av_frame_alloc();
-    if (d->codec) d->codec->flags|=AV_CODEC_FLAG_COPY_OPAQUE; /* attached data follows its picture */
+    if (d->codec) {
+        d->codec->flags|=AV_CODEC_FLAG_COPY_OPAQUE; /* attached data follows its picture */
+        d->codec->thread_count=0; /* auto multi-threaded H.264 decode */
+    }
     if (!d->codec || !d->packet || !d->frame || !d->nv12 || avcodec_open2(d->codec,codec,NULL)<0) {
         avcodec_free_context(&d->codec); av_packet_free(&d->packet); av_frame_free(&d->frame); av_frame_free(&d->nv12);
         free(d); return ERR_API_FAIL;

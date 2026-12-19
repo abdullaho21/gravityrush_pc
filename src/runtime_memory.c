@@ -82,14 +82,15 @@ static void read_lock(void) { if (!exclusive_depth && !shared_depth++) AcquireSR
 static void read_unlock(void) { if (!exclusive_depth && !--shared_depth) ReleaseSRWLockShared(&lock); }
 #else
 static pthread_rwlock_t lock=PTHREAD_RWLOCK_INITIALIZER;
+static __thread unsigned shared_depth;
 static void write_lock(void) {
     if (!exclusive_depth++) { pthread_rwlock_wrlock(&lock); __atomic_add_fetch(&table_generation,1,__ATOMIC_ACQ_REL); }
 }
 static void write_unlock(void) {
     if (!--exclusive_depth) { __atomic_add_fetch(&table_generation,1,__ATOMIC_RELEASE); pthread_rwlock_unlock(&lock); }
 }
-static void read_lock(void) { if (!exclusive_depth) pthread_rwlock_rdlock(&lock); }
-static void read_unlock(void) { if (!exclusive_depth) pthread_rwlock_unlock(&lock); }
+static void read_lock(void) { if (!exclusive_depth && !shared_depth++) pthread_rwlock_rdlock(&lock); }
+static void read_unlock(void) { if (!exclusive_depth && !--shared_depth) pthread_rwlock_unlock(&lock); }
 #endif
 static Block blocks[LIMIT];
 static Vma *vmas; static size_t vma_count, vma_capacity;
@@ -824,6 +825,65 @@ void *runtime_low_map(size_t size, int prot) {
     return p==MAP_FAILED ? NULL : p;
 #endif
 }
+/* Small-object slab allocator below 1 TiB (64..4096 B power-of-2 bins backed by 64 KiB
+ * runtime_low_map slabs; larger blocks map directly). Lets Linux drop mallopt(M_ARENA_MAX, 1)
+ * so glibc keeps per-thread arenas for Mesa/RADV, shader workers, FFmpeg and SDL3. */
+#ifndef _WIN32
+#define LOW_ALLOC_MIN_SHIFT 6
+#define LOW_ALLOC_MAX_SHIFT 12
+#define LOW_ALLOC_BINS (LOW_ALLOC_MAX_SHIFT - LOW_ALLOC_MIN_SHIFT + 1)
+#define LOW_ALLOC_SLAB (64u * 1024u)
+static pthread_mutex_t low_alloc_lock = PTHREAD_MUTEX_INITIALIZER;
+static void *low_alloc_free[LOW_ALLOC_BINS];
+static int low_alloc_bin(size_t size) {
+    size_t s = size ? size : 1;
+    int shift = LOW_ALLOC_MIN_SHIFT;
+    while (shift <= LOW_ALLOC_MAX_SHIFT && (size_t)1u << shift < s) ++shift;
+    return shift <= LOW_ALLOC_MAX_SHIFT ? shift - LOW_ALLOC_MIN_SHIFT : -1;
+}
+#endif
+void *runtime_low_alloc(size_t size) {
+#ifdef _WIN32
+    size_t aligned = ((size ? size : 1) + 63u) & ~(size_t)63u;
+    void *p = _aligned_malloc(aligned, 64);
+    if (p) memset(p, 0, aligned);
+    return p;
+#else
+    int bin = low_alloc_bin(size);
+    if (bin < 0) return runtime_low_map(size, PROT_READ | PROT_WRITE);
+    size_t chunk = (size_t)1u << (bin + LOW_ALLOC_MIN_SHIFT);
+    pthread_mutex_lock(&low_alloc_lock);
+    void *p = low_alloc_free[bin];
+    if (!p) {
+        unsigned char *slab = runtime_low_map(LOW_ALLOC_SLAB, PROT_READ | PROT_WRITE);
+        if (!slab) { pthread_mutex_unlock(&low_alloc_lock); return NULL; }
+        for (size_t off = chunk; off + chunk <= LOW_ALLOC_SLAB; off += chunk) {
+            *(void **)(slab + off) = low_alloc_free[bin];
+            low_alloc_free[bin] = slab + off;
+        }
+        p = slab;
+    } else {
+        low_alloc_free[bin] = *(void **)p;
+        memset(p, 0, chunk);
+    }
+    pthread_mutex_unlock(&low_alloc_lock);
+    return p;
+#endif
+}
+void runtime_low_free(void *ptr, size_t size) {
+    if (!ptr) return;
+#ifdef _WIN32
+    (void)size;
+    _aligned_free(ptr);
+#else
+    int bin = low_alloc_bin(size);
+    if (bin < 0) { munmap(ptr, align_up(size, PAGE)); return; }
+    pthread_mutex_lock(&low_alloc_lock);
+    *(void **)ptr = low_alloc_free[bin];
+    low_alloc_free[bin] = ptr;
+    pthread_mutex_unlock(&low_alloc_lock);
+#endif
+}
 /* ---- GPU library interface (gpu/shim/gow3gpu.cpp) ---- */
 /* Optimizations switched off at run time (diagnostics): the number in the file named by
  * GOW3_TOGGLE_FILE, re-read every 250 ms. Bits: 1 region cache, 2 fetch shader cache,
@@ -909,7 +969,7 @@ int runtime_memory_write_backing(uintptr_t address, const void *data, uint64_t s
 }
 /* Per-thread cache of recently found regions for the GPU's per-draw queries:
  * entries hold for as long as the table generation they were read at. */
-typedef struct { uint64_t generation; uintptr_t start, end; int kind; } CachedRegion;
+typedef struct { uint64_t generation; uintptr_t start, end; int kind, prot; } CachedRegion;
 static __thread CachedRegion region_cache[8];
 static __thread unsigned region_cache_next;
 static const CachedRegion *cached_region(uintptr_t address) {
@@ -925,7 +985,7 @@ static const CachedRegion *cached_region(uintptr_t address) {
 static void cache_region(size_t i) {
     uint64_t generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
     if (i==vma_count || (generation & 1)) return;
-    region_cache[region_cache_next++ % 8]=(CachedRegion){generation,vmas[i].start,vmas[i].end,vmas[i].kind};
+    region_cache[region_cache_next++ % 8]=(CachedRegion){generation,vmas[i].start,vmas[i].end,vmas[i].kind,vmas[i].prot};
 }
 /* Mapped length from address, up to size, across adjacent mappings. */
 uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
@@ -959,9 +1019,18 @@ int runtime_memory_region(uintptr_t address, uintptr_t *start, uintptr_t *end, i
 }
 /* GPU page tracking: restrict host access, never beyond the guest's own protection. */
 void runtime_memory_gpu_protect(uintptr_t address, uint64_t size, int read, int write) {
+    const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
+    if (c && size<=c->end-address) {
+        if (c->kind==KIND_RESERVED) return;
+        int guest=host_prot(c->prot);
+        int want=(read ? PROT_READ : 0)|(write ? PROT_WRITE|PROT_READ : 0)|(guest & PROT_EXEC);
+        host_protect(address,size,guest & want);
+        return;
+    }
     read_lock();
     for (size_t i=vma_index(address); i<vma_count && vmas[i].start<address+size; ++i) {
         if (vmas[i].kind==KIND_RESERVED) continue;
+        if (vmas[i].start<=address && address<vmas[i].end) cache_region(i);
         uintptr_t a=vmas[i].start>address ? vmas[i].start : address;
         uintptr_t b=vmas[i].end<address+size ? vmas[i].end : address+size;
         int guest=host_prot(vmas[i].prot);
@@ -975,6 +1044,8 @@ int runtime_memory_is_mapped(uintptr_t address, uint64_t size) {
     const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
     if (c && c->kind!=KIND_RESERVED && size<=c->end-address) return 1;
     read_lock();
+    size_t i=vma_index(address);
+    if (i<vma_count && vmas[i].start<=address) cache_region(i);
     int result=covered(address,address+size,0);
     read_unlock();
     return result;

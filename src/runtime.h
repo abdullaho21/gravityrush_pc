@@ -85,6 +85,9 @@ void runtime_thread_keys_cleanup(void);
 /* Guest-visible errno values are FreeBSD's. */
 int32_t runtime_guest_errno(int host_errno);
 void *runtime_low_map(size_t size, int prot);
+/* 64-byte aligned, zeroed allocations below 1 TiB for guest-visible handles and TLS. */
+void *runtime_low_alloc(size_t size);
+void runtime_low_free(void *ptr, size_t size);
 /* Windows: reserves the PS4 user address range as a placeholder (no-op elsewhere). */
 void runtime_memory_reserve(void);
 uintptr_t runtime_ajm_resolve(const char *name);
