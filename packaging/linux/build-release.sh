@@ -25,9 +25,13 @@ mkdir -p out/release dist
 user=()
 [[ $(basename "$engine") != docker ]] || user=(--user "$(id -u):$(id -g)")
 # HOME: package.sh refuses a package that contains the build's home folder.
+pgo=${GOW3_PGO:-}
+if [[ -z $pgo ]]; then
+    if [[ -n $(find pgo -name '*.gcda' -print -quit 2>/dev/null) ]]; then pgo=use; else pgo=off; fi
+fi
 "$engine" run --rm "${user[@]}" -v "$PWD:/src" -v "$PWD/out/release:/src/out" -w /src \
-    -e HOME=/home/build -e GOW3_PGO="${GOW3_PGO:-off}" -e GOW3_LTO="${GOW3_LTO:-ON}" \
-    -e CPLUS_INCLUDE_PATH=/src/gpu/third_party/xbyak \
+    -e HOME=/home/build -e GOW3_PGO="$pgo" -e GOW3_LTO="${GOW3_LTO:-ON}" \
+    -e GOW3_MARCH="${GOW3_MARCH:-x86-64-v3}" \
     "$image" bash -c 'bash build.sh && packaging/linux/package.sh "$1"' build-release "$version"
 
 tarball="dist/gravityrush-pc-$version-x86_64.tar.gz"

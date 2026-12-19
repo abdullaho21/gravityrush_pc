@@ -484,19 +484,33 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     vk::Extent2D image_size{};
     if (upscaled) {
         const auto device = instance.GetDevice();
-        // The port's image may also be a storage image (written through a UNORM view): this
-        // view only samples.
-        const vk::ImageViewUsageCreateInfo sampled_only{.usage = vk::ImageUsageFlagBits::eSampled};
-        image_view = Check(device.createImageView({
-            .pNext = &sampled_only,
-            .image = display.image,
-            .viewType = vk::ImageViewType::e2D,
-            .format = view_info.format,
-            .components = {vk::ComponentSwizzle::eIdentity, vk::ComponentSwizzle::eIdentity,
-                           vk::ComponentSwizzle::eIdentity, vk::ComponentSwizzle::eOne},
-            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-        }));
-        draw_scheduler.DeferOperation([device, image_view] { device.destroyImageView(image_view); });
+        for (const auto& entry : upscaled_sampled_views) {
+            if (entry.image == display.image && entry.format == view_info.format) {
+                image_view = *entry.view;
+                break;
+            }
+        }
+        if (!image_view) {
+            // The port's image may also be a storage image (written through a UNORM view): this
+            // view only samples.
+            const vk::ImageViewUsageCreateInfo sampled_only{.usage = vk::ImageUsageFlagBits::eSampled};
+            auto unique_view = Check(device.createImageViewUnique({
+                .pNext = &sampled_only,
+                .image = display.image,
+                .viewType = vk::ImageViewType::e2D,
+                .format = view_info.format,
+                .components = {vk::ComponentSwizzle::eIdentity, vk::ComponentSwizzle::eIdentity,
+                               vk::ComponentSwizzle::eIdentity, vk::ComponentSwizzle::eOne},
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+            }));
+            image_view = *unique_view;
+            if (upscaled_sampled_views.size() >= 16) {
+                auto stale = std::move(upscaled_sampled_views.front().view);
+                upscaled_sampled_views.erase(upscaled_sampled_views.begin());
+                draw_scheduler.DeferOperation([v = std::move(stale)]() mutable { v.reset(); });
+            }
+            upscaled_sampled_views.push_back({display.image, view_info.format, std::move(unique_view)});
+        }
         image_size = vk::Extent2D{display.width, display.height};
         const vk::ImageMemoryBarrier2 to_read{
             .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,

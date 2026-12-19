@@ -213,13 +213,44 @@ struct Upscaler::Impl {
     bool ready = false;
     bool uploaded = false;
 
+    enum class ResId : uint8_t {
+        InputColor,
+        Velocity,
+        Depth,
+        History,
+        Reprojected,
+        Recurrent,
+        AutoExposureRead,
+        AutoExposureWrite,
+        SpdAtomic,
+        SpdMip5,
+        MlsrOutput,
+        RcasInput,
+        RcasOutput,
+        ScratchBuffer,
+        InitializerBuffer,
+        MlsrUbo,
+        SpdUbo,
+        RcasUbo,
+        TensorUbo,
+    };
+    enum class PassKind : uint8_t { Spd, Prepass, Rcas, Postpass, BorderPost, Run };
+    struct ResolvedBinding {
+        uint32_t binding;
+        VkDescriptorType type;
+        ResId res;
+    };
     struct Pass {
         Reflection refl;
         VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
         VkPipelineLayout layout = VK_NULL_HANDLE;
         VkPipeline pipeline = VK_NULL_HANDLE;
+        PassKind kind = PassKind::Run;
+        uint32_t level = 0;
+        std::vector<ResolvedBinding> resolved;
     };
     std::array<Pass, kPassCount> passes{};
+    VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
     VkSampler linear_clamp = VK_NULL_HANDLE;
 
     struct Img {
@@ -264,6 +295,10 @@ struct Upscaler::Impl {
                 profile_pool = VK_NULL_HANDLE;
             }
         }
+        VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        if (vkCreatePipelineCache(device, &pcci, nullptr, &pipeline_cache) != VK_SUCCESS) {
+            pipeline_cache = VK_NULL_HANDLE;
+        }
     }
 
     void CollectProfile(uint32_t slot) {
@@ -297,6 +332,7 @@ struct Upscaler::Impl {
 
     ~Impl() {
         Destroy();
+        if (pipeline_cache) vkDestroyPipelineCache(device, pipeline_cache, nullptr);
         if (profile_pool) vkDestroyQueryPool(device, profile_pool, nullptr);
     }
 
@@ -466,11 +502,62 @@ struct Upscaler::Impl {
         pci.stage.module = module;
         pci.stage.pName = p.refl.entry.c_str();
         pci.layout = p.layout;
-        const VkResult r = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pci, nullptr, &p.pipeline);
+        const VkResult r = vkCreateComputePipelines(device, pipeline_cache, 1, &pci, nullptr, &p.pipeline);
         vkDestroyShaderModule(device, module, nullptr);
         if (r != VK_SUCCESS) {
             error = path + ": pipeline creation failed (" + std::to_string(int(r)) + ")";
             return false;
+        }
+        // Pre-resolve pass kind, level, and resource bindings once so Record() does zero heap
+        // allocations or string comparisons per frame.
+        const std::string_view name{kPasses[index]};
+        if (name == "spd") {
+            p.kind = PassKind::Spd;
+        } else if (name == "prepass") {
+            p.kind = PassKind::Prepass;
+        } else if (name == "rcas") {
+            p.kind = PassKind::Rcas;
+        } else if (name == "postpass") {
+            p.kind = PassKind::Postpass;
+        } else if (name.ends_with("_post")) {
+            p.kind = PassKind::BorderPost;
+            const uint32_t k = name == "pass0_post" ? 0u : uint32_t(std::stoi(std::string(name.substr(4))));
+            p.level = k ? kPostLevel[k] : 1u;
+        } else {
+            p.kind = PassKind::Run;
+            const uint32_t k = uint32_t(std::stoi(std::string(name.substr(4))));
+            p.level = kRunLevel[k];
+        }
+        p.resolved.clear();
+        p.resolved.reserve(p.refl.bindings.size());
+        for (const Binding& b : p.refl.bindings) {
+            if (b.type == VK_DESCRIPTOR_TYPE_SAMPLER) continue;
+            const std::string& n = b.name;
+            ResId res;
+            if (n == "r_input_color") res = ResId::InputColor;
+            else if (n == "r_velocity") res = ResId::Velocity;
+            else if (n == "r_depth") res = ResId::Depth;
+            else if (n == "r_history_color" || n == "rw_history_color") res = ResId::History;
+            else if (n == "r_reprojected_color" || n == "rw_reprojected_color") res = ResId::Reprojected;
+            else if (n == "r_recurrent_0" || n == "rw_recurrent_0") res = ResId::Recurrent;
+            else if (n == "r_auto_exposure_texture") res = ResId::AutoExposureRead;
+            else if (n == "rw_auto_exposure_texture") res = ResId::AutoExposureWrite;
+            else if (n == "rw_spd_global_atomic") res = ResId::SpdAtomic;
+            else if (n == "rw_autoexp_mip_5") res = ResId::SpdMip5;
+            else if (n == "rw_mlsr_output_color") res = ResId::MlsrOutput;
+            else if (n == "r_rcas_input") res = ResId::RcasInput;
+            else if (n == "rw_rcas_output") res = ResId::RcasOutput;
+            else if (n == "ScratchBuffer") res = ResId::ScratchBuffer;
+            else if (n == "InitializerBuffer") res = ResId::InitializerBuffer;
+            else if (n == "MLSR_Optimized_Constants") res = ResId::MlsrUbo;
+            else if (n == "AutoExposureSPDConstants") res = ResId::SpdUbo;
+            else if (n == "cbRCAS") res = ResId::RcasUbo;
+            else if (n == "CsTensorSizes") res = ResId::TensorUbo;
+            else {
+                error = std::string(name) + ": unknown resource " + n;
+                return false;
+            }
+            p.resolved.push_back({b.binding, b.type, res});
         }
         return true;
     }
@@ -668,87 +755,82 @@ struct Upscaler::Impl {
         between.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         between.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
         // Earlier work of the caller on the inputs (render, copies) is the caller's barrier.
+        std::array<VkWriteDescriptorSet, 24> writes{};
+        std::array<VkDescriptorImageInfo, 24> images{};
+        std::array<VkDescriptorBufferInfo, 24> buffers{};
         for (uint32_t index = 0; index < kPassCount; ++index) {
-            const std::string name = kPasses[index];
-            if ((name == "spd" && !f.auto_exposure) || (name == "rcas" && !f.sharpen)) {
+            const Pass& p = passes[index];
+            if ((p.kind == PassKind::Spd && !f.auto_exposure) ||
+                (p.kind == PassKind::Rcas && !f.sharpen)) {
                 continue;
             }
-            const Pass& p = passes[index];
-            std::vector<VkWriteDescriptorSet> writes;
-            std::vector<VkDescriptorImageInfo> images;
-            std::vector<VkDescriptorBufferInfo> buffers;
-            images.reserve(p.refl.bindings.size());
-            buffers.reserve(p.refl.bindings.size());
-            for (const Binding& b : p.refl.bindings) {
-                VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            uint32_t nw = 0, ni = 0, nb = 0;
+            for (const ResolvedBinding& b : p.resolved) {
+                VkWriteDescriptorSet& w = writes[nw++];
+                w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
                 w.dstBinding = b.binding;
                 w.descriptorCount = 1;
                 w.descriptorType = b.type;
                 const auto image = [&](VkImageView view) {
-                    images.push_back({VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL});
-                    w.pImageInfo = &images.back();
+                    images[ni] = {VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
+                    w.pImageInfo = &images[ni++];
                 };
                 const auto buffer = [&](VkBuffer buf, VkDeviceSize offset, VkDeviceSize range) {
-                    buffers.push_back({buf, offset, range});
-                    w.pBufferInfo = &buffers.back();
+                    buffers[nb] = {buf, offset, range};
+                    w.pBufferInfo = &buffers[nb++];
                 };
-                const std::string& n = b.name;
-                if (b.type == VK_DESCRIPTOR_TYPE_SAMPLER) {
-                    continue; // immutable
-                } else if (n == "r_input_color") image(f.color.view);
-                else if (n == "r_velocity") image(f.motion.view);
-                else if (n == "r_depth") image(f.depth.view);
-                else if (n == "r_history_color" || n == "rw_history_color") image(history.view);
-                else if (n == "r_reprojected_color" || n == "rw_reprojected_color") image(reprojected.view);
-                else if (n == "r_recurrent_0" || n == "rw_recurrent_0") image(recurrent.view);
-                else if (n == "r_auto_exposure_texture") image(exposure_image.view);
-                else if (n == "rw_auto_exposure_texture") image(exposure.view);
-                else if (n == "rw_spd_global_atomic") image(spd_atomic.view);
-                else if (n == "rw_autoexp_mip_5") image(spd_mip5.view);
-                else if (n == "rw_mlsr_output_color") image(f.sharpen ? mlsr_output.view : final_output->view);
-                else if (n == "r_rcas_input") image(mlsr_output.view);
-                else if (n == "rw_rcas_output") image(final_output->view);
-                else if (n == "ScratchBuffer") buffer(scratch.buffer, 0, VK_WHOLE_SIZE);
-                else if (n == "InitializerBuffer") buffer(initializer.buffer, 0, VK_WHOLE_SIZE);
-                else if (n == "MLSR_Optimized_Constants") buffer(ubo.buffer, slot, sizeof(Mlsr));
-                else if (n == "AutoExposureSPDConstants") buffer(ubo.buffer, slot + ubo_align, sizeof(Spd));
-                else if (n == "cbRCAS") buffer(ubo.buffer, slot + 2 * ubo_align, sizeof(Rcas));
-                else if (n == "CsTensorSizes") buffer(tensor_ubo.buffer, 0, 272);
-                else {
-                    error = name + ": unknown resource " + n;
-                    return false;
+                switch (b.res) {
+                case ResId::InputColor: image(f.color.view); break;
+                case ResId::Velocity: image(f.motion.view); break;
+                case ResId::Depth: image(f.depth.view); break;
+                case ResId::History: image(history.view); break;
+                case ResId::Reprojected: image(reprojected.view); break;
+                case ResId::Recurrent: image(recurrent.view); break;
+                case ResId::AutoExposureRead: image(exposure_image.view); break;
+                case ResId::AutoExposureWrite: image(exposure.view); break;
+                case ResId::SpdAtomic: image(spd_atomic.view); break;
+                case ResId::SpdMip5: image(spd_mip5.view); break;
+                case ResId::MlsrOutput: image(f.sharpen ? mlsr_output.view : final_output->view); break;
+                case ResId::RcasInput: image(mlsr_output.view); break;
+                case ResId::RcasOutput: image(final_output->view); break;
+                case ResId::ScratchBuffer: buffer(scratch.buffer, 0, VK_WHOLE_SIZE); break;
+                case ResId::InitializerBuffer: buffer(initializer.buffer, 0, VK_WHOLE_SIZE); break;
+                case ResId::MlsrUbo: buffer(ubo.buffer, slot, sizeof(Mlsr)); break;
+                case ResId::SpdUbo: buffer(ubo.buffer, slot + ubo_align, sizeof(Spd)); break;
+                case ResId::RcasUbo: buffer(ubo.buffer, slot + 2 * ubo_align, sizeof(Rcas)); break;
+                case ResId::TensorUbo: buffer(tensor_ubo.buffer, 0, 272); break;
                 }
-                writes.push_back(w);
             }
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
-            push_descriptors(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, uint32_t(writes.size()),
-                             writes.data());
+            push_descriptors(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, nw, writes.data());
             uint32_t gx = 1, gy = 1;
-            if (name == "spd") {
+            switch (p.kind) {
+            case PassKind::Spd:
                 gx = CeilDiv(rw, 64);
                 gy = CeilDiv(rh, 64);
-            } else if (name == "prepass" || name == "rcas") {
+                break;
+            case PassKind::Prepass:
+            case PassKind::Rcas:
                 gx = CeilDiv(aw, 16);
                 gy = CeilDiv(ah, 16);
-            } else if (name == "postpass") {
+                break;
+            case PassKind::Postpass:
                 gx = CeilDiv(aw, 32);
                 gy = CeilDiv(ah, 32);
-            } else if (name.ends_with("_post")) {
-                // Clears the border of a tensor: threads as the shader counts them (it stops the
-                // rest) from the tensor size and the tier's allocation.
-                const uint32_t k = name == "pass0_post" ? 0 : uint32_t(std::stoi(name.substr(4)));
-                const uint32_t level = k ? kPostLevel[k] : 1;
-                const uint32_t w = aw >> level, h = ah >> level;
-                const uint32_t tw = (tier2160 ? 3840u : 1920u) >> level;
-                const uint32_t th = (tier2160 ? 2160u : 1080u) >> level;
+                break;
+            case PassKind::BorderPost: {
+                const uint32_t w = aw >> p.level, h = ah >> p.level;
+                const uint32_t tw = (tier2160 ? 3840u : 1920u) >> p.level;
+                const uint32_t th = (tier2160 ? 2160u : 1080u) >> p.level;
                 const uint32_t kx = std::min(tw + 1 - w, 5u), ky = std::min(th + 1 - h, 1u);
                 const uint32_t threads = (w + 1 + kx) + h + h * kx + (w + 1 + kx) * ky;
                 gx = CeilDiv(threads, p.refl.local_size[0]);
-            } else {
-                const uint32_t k = uint32_t(std::stoi(name.substr(4)));
-                const uint32_t level = kRunLevel[k];
-                gx = CeilDiv(aw >> level, 64);
-                gy = ah >> level;
+                break;
+            }
+            case PassKind::Run:
+                gx = CeilDiv(aw >> p.level, 64);
+                gy = ah >> p.level;
+                break;
             }
             vkCmdDispatch(cmd, gx, gy, 1);
             if (profile_pool) {

@@ -144,6 +144,13 @@ private:
     std::condition_variable free_cv;
     std::condition_variable_any frame_cv;
     std::vector<VAddr> vo_buffers_addr;
+    // Cached sampled-only views for upscaled display images (avoids per-frame create/destroy).
+    struct SampledViewEntry {
+        vk::Image image{};
+        vk::Format format{};
+        vk::UniqueImageView view;
+    };
+    std::vector<SampledViewEntry> upscaled_sampled_views;
 };
 
 } // namespace Vulkan

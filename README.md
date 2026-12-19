@@ -91,9 +91,10 @@ threads to cores (written for 8-core CPUs). Together they reached 303 FPS in one
 
 ### What carries over to other PCs
 
-- **Built for any 64-bit PC:** no CPU-specific instructions (`-march`), built against glibc 2.39 in a
-  container and started on clean Ubuntu 24.04, Debian 13 and Arch Linux before every release (that check
-  loads every library and runs a Vulkan test on a software driver; it does not play the game).
+- **Built for x86-64-v3 Linux PCs (Haswell+ / Zen+ / Steam Deck):** compiled with `-O3 -march=x86-64-v3 -fno-plt`
+  and LTO (override via `GOW3_MARCH=` for baseline x86-64), built against glibc 2.39 in a container and
+  started on clean Ubuntu 24.04, Debian 13 and Arch Linux before every release (that check loads every
+  library and runs a Vulkan test on a software driver; it does not play the game).
 - **Heap fix:** applies wherever glibc is the C library (every desktop Linux and SteamOS). The page faults
   came from the port's own memory use, not from this PC, so other CPUs should lose the same frame time;
   how much FPS that is depends on the frame rate. Measured only here, with the draw pipe on.
@@ -107,14 +108,22 @@ threads to cores (written for 8-core CPUs). Together they reached 303 FPS in one
 
 ### All changes
 
-- Fibers (`libSceFiber`) on `ucontext`, plus small Linux build fixes.
-- `run.py` starts the Linux runtime, and the in-game "Apply and restart" works.
-- One small speed fix: no copy of the fetch shader data on every draw (toggle bit 61 turns it off).
-- Steadier and faster frame rate: the port kept one heap for all threads but left glibc's trim
-  threshold at 128 KiB, so in most launches a large per-frame buffer was handed back to the kernel and
-  faulted in again every frame (~850 page faults, ~0.4 ms per frame on the game's DrawThread). The same
-  build ran at 261–299 FPS depending on the launch; with the fix 273–288, all in the fast mode (measured
-  in one test view on a 7800X3D; what is left follows other programs' CPU use).
+- Fast syscall-free x86-64 assembly fibers (`libSceFiber`, ~10.7 ns/switch) with `< 1 TiB` guarded
+  stack pooling and PS4 MXCSR (`0x9fc0`), plus Linux SSE4a (`EXTRQ`/`INSERTQ`) emulation for Intel CPUs.
+- Dedicated `< 1 TiB` slab allocator (`runtime_low_alloc`) for guest-visible handles and TLS so
+  Mesa/RADV, shader workers, FFmpeg, and SDL3 keep per-thread glibc arenas (no `mallopt(M_ARENA_MAX, 1)`
+  lock), while keeping generous trim/pad thresholds so per-frame heap buffers are not re-faulted.
+- `run.py` starts the Linux runtime cleanly, with instant in-game "Apply and restart" (fixed 30 s
+  Linux restart wait).
+- Stability fixes: save-dialog `MOUSE_SOURCE` OOB read fix, flexible-memory `split_at()` fix,
+  `DrawPrep` AB-BA fault deadlock & speculative V# recovery guards, `ReadbackSpan` ordering race,
+  `StagingBufferPool` mutex, FSR 4/4.1.1 `>1080p` & unsynchronized-destroy fixes, Wayland
+  `VK_SUBOPTIMAL_KHR` handling, and hardened thread/condvar/audio/event-flag primitives.
+- Linux/RADV GPU & runtime perf: fetch-shader no-copy (toggle bit 61), RADV background SPIR-V warm-up
+  alongside Mesa's ACO cache, VMA BDA suballocation + memory budget tracking, zero-allocation FSR 4.1.1
+  replay + `VkPipelineCache`, first-page `FindImageFromRange`, cached upscaled display views, NGS2
+  playing-voice bitmask, multi-threaded H.264 videodec, `PR_SET_TIMERSLACK=1` on `PresentThread`,
+  and Linux VRAM/RAM/GPU% overlay telemetry.
 - Frame generation (above), ported from [SpartanPort](https://github.com/FelipePrado0/SpartanPort)
   (#1123) and adapted to Gravity Rush: its GPU thread runs a frame ahead of the flips, so each display
   buffer keeps its own captured frame, and frame generation also works without upscaling.
@@ -134,7 +143,7 @@ sudo pacman -S --needed base-devel git cmake ninja pkgconf python glslang vulkan
     sdl3 ffmpeg freetype2 fmt boost robin-map zydis xxhash libx11
 git clone --recursive -b linux https://github.com/abdullaho21/gravityrush_pc && cd gravityrush_pc
 git clone --depth 1 -b v3.3.0 https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator vma
-CMAKE_INCLUDE_PATH="$PWD/vma/include" CPLUS_INCLUDE_PATH="$PWD/gpu/third_party/xbyak" GOW3_RELEASE=1 bash build.sh
+CMAKE_INCLUDE_PATH="$PWD/vma/include" GOW3_RELEASE=1 bash build.sh
 linux/gravityrush-pc /path/to/your/game
 ```
 
