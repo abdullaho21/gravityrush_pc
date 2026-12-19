@@ -85,11 +85,11 @@ void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
                           VmaAllocationInfo* out_alloc_info) {
     const bool with_bda = bool(buffer_ci.usage & vk::BufferUsageFlagBits::eShaderDeviceAddress);
     if (mem_type != MemoryType::Sparse) {
-        const VmaAllocationCreateFlags bda_flag =
-            with_bda ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0;
+        // VMA is created with VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT and handles BDA
+        // suballocations natively; forcing DEDICATED_MEMORY_BIT bypassed VMA suballocation on
+        // every buffer and inflated RADV GEM BO counts.
         const VmaAllocationCreateInfo alloc_ci = {
-            .flags =
-                VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT | bda_flag | MemoryUsageVmaFlags(mem_type),
+            .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT | MemoryUsageVmaFlags(mem_type),
             .usage = MemoryUsageVma(mem_type),
             .requiredFlags = 0,
             .preferredFlags = MemoryUsagePreferredVmaFlags(mem_type),

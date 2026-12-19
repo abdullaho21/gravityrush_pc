@@ -662,6 +662,13 @@ void TemporalUpscaler::FinishUpscale() {
                         {depth.GetImage(), depth_view, depth.info.pixel_format,
                          vk::ImageAspectFlagBits::eDepth, f.width, f.height},
                         f.width, f.height, f.out_width, f.out_height, f.frame_ms, false, &output);
+    } else if (UseFsr4()) {
+        const Fsr4Upscaler::Image output{vk::Image(slot.upscaled), *slot.upscaled_view,
+                                         f.out_width, f.out_height};
+        ok = RecordFsr4(cmdbuf,
+                        {vk::Image(slot.pre_hud), *slot.pre_hud_view, f.width, f.height},
+                        {depth.GetImage(), depth_view, f.width, f.height},
+                        f.width, f.height, f.out_width, f.out_height, f.frame_ms, &output);
     } else {
         const auto& settings = Gow3Settings::Get();
         FfxVkPortableUpscaleDispatchInfo info{};
@@ -2537,7 +2544,7 @@ bool TemporalUpscaler::UseFsr4() const {
 
 bool TemporalUpscaler::RecordFsr4(vk::CommandBuffer cmdbuf, Fsr4Upscaler::Image color,
                                   Fsr4Upscaler::Image depth, u32 w, u32 h, u32 ow, u32 oh,
-                                  float frame_ms) {
+                                  float frame_ms, const Fsr4Upscaler::Image* output) {
     const auto& settings = Gow3Settings::Get();
     // Same jitter convention as FSR 3; the menu (or toggle 1 << 26) flips it for tests.
     const float sign =
@@ -2545,12 +2552,14 @@ bool TemporalUpscaler::RecordFsr4(vk::CommandBuffer cmdbuf, Fsr4Upscaler::Image 
     if (!fsr4) {
         fsr4 = std::make_unique<Fsr4Upscaler>(instance, scheduler);
     }
+    const Fsr4Upscaler::Image out_img =
+        output ? *output : Fsr4Upscaler::Image{vk::Image(output_image), *output_view, ow, oh};
     const bool ok = fsr4->Record({
         .cmdbuf = cmdbuf,
         .color = color,
         .depth = depth,
         .motion = {vk::Image(motion_image), *motion_view, w, h},
-        .output = {vk::Image(output_image), *output_view, ow, oh},
+        .output = out_img,
         .render_width = w,
         .render_height = h,
         .preset = applied_preset,

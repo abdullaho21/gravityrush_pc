@@ -1091,10 +1091,13 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     push_data.xoffset *= target_scale[0];
     push_data.yscale *= target_scale[1];
     push_data.yoffset *= target_scale[1];
+    const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
+    const auto& fetch_shader = pipeline->GetFetchShader();
+    const auto [vertex_offset, instance_offset] = GetDrawOffsets(regs, vs_info, fetch_shader);
     if (motion_draw && motion_geometry) {
-        const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
-        const auto [base_vertex, first_instance] =
-            GetDrawOffsets(regs, vs, pipeline->GetFetchShader());
+        const auto& vs = vs_info;
+        const u32 base_vertex = vertex_offset;
+        const u32 first_instance = instance_offset;
         const u32 index_size =
             regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16 ? 2u : 4u;
         const VAddr index_address = is_indexed
@@ -1189,10 +1192,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     UpdateDynamicState(pipeline, is_indexed);
     MarkPass(pipeline, state);
     scheduler.BeginRendering(state);
-
-    const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
-    const auto& fetch_shader = pipeline->GetFetchShader();
-    const auto [vertex_offset, instance_offset] = GetDrawOffsets(regs, vs_info, fetch_shader);
 
     const vk::Pipeline handle = pipeline->Handle();
     const vk::Pipeline square = SquarePass(*pipeline);
@@ -2188,9 +2187,12 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 }
                 if (ring->size == 224 && gr_camera_draw &&
                     stage.sw_stage == Shader::SwStage::Vertex) {
-                    camera_motion->OnGravityRushCamera(
-                        reinterpret_cast<const float*>(constant_ring->Data(ring->offset)),
-                        gr_viewport[0], gr_viewport[1], gr_viewport[2]);
+                    const float* cam_src = memory->IsValidGpuMapping(ring->address, 0)
+                                               ? reinterpret_cast<const float*>(ring->address)
+                                               : reinterpret_cast<const float*>(
+                                                     constant_ring->Data(ring->offset));
+                    camera_motion->OnGravityRushCamera(cam_src, gr_viewport[0], gr_viewport[1],
+                                                       gr_viewport[2]);
                 }
                 push_data.AddOffset(binding.buffer, 0);
             }

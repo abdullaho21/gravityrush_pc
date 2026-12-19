@@ -118,10 +118,52 @@ void Run(const Vulkan::Instance* instance) {
     }
 }
 #else
+#include <cstdio>
+#include <filesystem>
+#include <unistd.h>
+
 void Run(const Vulkan::Instance* instance) {
+    // Locate AMD/DRM gpu_busy_percent once (first readable card).
+    std::string gpu_busy_path;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator("/sys/class/drm", ec)) {
+        const auto candidate = entry.path() / "device" / "gpu_busy_percent";
+        if (std::filesystem::is_regular_file(candidate, ec)) {
+            gpu_busy_path = candidate.string();
+            break;
+        }
+    }
+    const long page_bytes = sysconf(_SC_PAGESIZE);
+    const long phys_pages = sysconf(_SC_PHYS_PAGES);
+    const double total_ram_gb =
+        (page_bytes > 0 && phys_pages > 0)
+            ? double(uint64_t(phys_pages) * uint64_t(page_bytes)) / (1024.0 * 1024.0 * 1024.0)
+            : -1.0;
     while (true) {
         Sample s;
         s.gpu_name = std::string(instance->GetModelName());
+        s.ram_total_gb = total_ram_gb;
+        constexpr double GiB = 1024.0 * 1024.0 * 1024.0;
+        if (instance->GetDeviceMemoryUsage() || instance->GetDeviceMemoryBudgetNow()) {
+            s.vram_used_gb = double(instance->GetDeviceMemoryUsage()) / GiB;
+            s.vram_total_gb = double(instance->GetDeviceMemoryBudgetNow()) / GiB;
+        }
+        if (FILE* f = std::fopen("/proc/self/statm", "r")) {
+            unsigned long size = 0, resident = 0;
+            if (std::fscanf(f, "%lu %lu", &size, &resident) == 2 && page_bytes > 0) {
+                s.ram_used_gb = double(resident) * double(page_bytes) / GiB;
+            }
+            std::fclose(f);
+        }
+        if (!gpu_busy_path.empty()) {
+            if (FILE* f = std::fopen(gpu_busy_path.c_str(), "r")) {
+                int pct = -1;
+                if (std::fscanf(f, "%d", &pct) == 1 && pct >= 0 && pct <= 100) {
+                    s.gpu_percent = float(pct);
+                }
+                std::fclose(f);
+            }
+        }
         {
             std::scoped_lock lock{mutex};
             latest = std::move(s);

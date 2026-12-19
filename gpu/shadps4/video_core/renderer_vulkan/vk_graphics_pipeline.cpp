@@ -205,6 +205,19 @@ GraphicsPipeline::GraphicsPipeline(
         });
     }
     stage = u32(Shader::SwStage::TessellationControl);
+    boost::container::static_vector<vk::ShaderModule, 3> owned_aux_modules;
+    const auto add_aux_module = [&](const std::vector<u32>& code) {
+        const auto mod = CompileSPV(code, instance.GetDevice());
+        owned_aux_modules.push_back(mod);
+        return mod;
+    };
+    const auto destroy_aux_modules = [&] {
+        for (const auto mod : owned_aux_modules) {
+            if (mod) {
+                instance.GetDevice().destroyShaderModule(mod);
+            }
+        }
+    };
     if (infos[stage]) {
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eTessellationControl,
@@ -219,7 +232,7 @@ GraphicsPipeline::GraphicsPipeline(
         }
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eTessellationControl,
-            .module = CompileSPV(sdata.tcs, instance.GetDevice()),
+            .module = add_aux_module(sdata.tcs),
             .pName = "main",
         });
     }
@@ -238,7 +251,7 @@ GraphicsPipeline::GraphicsPipeline(
         }
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eTessellationEvaluation,
-            .module = CompileSPV(sdata.tes, instance.GetDevice()),
+            .module = add_aux_module(sdata.tes),
             .pName = "main",
         });
     }
@@ -257,7 +270,7 @@ GraphicsPipeline::GraphicsPipeline(
         }
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eFragment,
-            .module = CompileSPV(sdata.fragment, instance.GetDevice()),
+            .module = add_aux_module(sdata.fragment),
             .pName = "main",
         });
     }
@@ -456,6 +469,7 @@ GraphicsPipeline::GraphicsPipeline(
         square_pipeline = std::move(square);
         SetObjectName(device, *square_pipeline, "Graphics Pipeline {} squaring pass", debug_str);
     }
+    destroy_aux_modules();
     g_gow3_pipeline_total_ns += NsSince(started);
     ++g_gow3_pipelines_built;
 }

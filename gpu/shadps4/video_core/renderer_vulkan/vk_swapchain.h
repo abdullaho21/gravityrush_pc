@@ -96,6 +96,10 @@ public:
         return needs_hdr;
     }
 
+    bool NeedsRecreation() const {
+        return needs_recreation;
+    }
+
 private:
     /// Selects the best available swapchain image format
     void FindPresentFormat();

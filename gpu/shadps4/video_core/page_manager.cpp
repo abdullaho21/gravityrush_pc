@@ -278,7 +278,13 @@ public:
         std::printf("GPU: memory tracking with userfaultfd write-protection\n");
     }
 
-    ~UffdImpl() = default;
+    ~UffdImpl() {
+        ufd_thread = {};
+        if (uffd >= 0) {
+            close(uffd);
+            uffd = -1;
+        }
+    }
 
     void OnMap(VAddr address, size_t size) override {
         uffdio_register reg{};
@@ -345,25 +351,29 @@ public:
             if (pollres <= 0 || !(pollfd.revents & POLLIN)) {
                 continue;
             }
-            uffd_msg msg;
-            const int readret = read(uffd, &msg, sizeof(msg));
-            if (readret != sizeof(msg)) {
+            uffd_msg msgs[32];
+            const ssize_t readret = read(uffd, msgs, sizeof(msgs));
+            if (readret < static_cast<ssize_t>(sizeof(uffd_msg))) {
                 continue;
             }
-            if (msg.event != UFFD_EVENT_PAGEFAULT) {
-                continue;
+            const size_t count = static_cast<size_t>(readret) / sizeof(uffd_msg);
+            for (size_t i = 0; i < count; ++i) {
+                const auto& msg = msgs[i];
+                if (msg.event != UFFD_EVENT_PAGEFAULT) {
+                    continue;
+                }
+                const VAddr addr = msg.arg.pagefault.address;
+                const auto ptid = msg.arg.pagefault.feat.ptid;
+                {
+                    Gow3Stats::Timer timer{Gow3Stats::t_write_faults};
+                    rasterizer->OnWriteFault(addr, rasterizer->IsGpuSideThreadId(ptid));
+                }
+                // Protect() clears with DONTWAKE (it may run for pages nobody waits on).
+                uffdio_range wake{};
+                wake.start = addr & ~u64(PM_PAGE_SIZE - 1);
+                wake.len = PM_PAGE_SIZE;
+                ioctl(uffd, UFFDIO_WAKE, &wake);
             }
-            const VAddr addr = msg.arg.pagefault.address;
-            const auto ptid = msg.arg.pagefault.feat.ptid;
-            {
-                Gow3Stats::Timer timer{Gow3Stats::t_write_faults};
-                rasterizer->OnWriteFault(addr, rasterizer->IsGpuSideThreadId(ptid));
-            }
-            // Protect() clears with DONTWAKE (it may run for pages nobody waits on).
-            uffdio_range wake{};
-            wake.start = addr & ~u64(PM_PAGE_SIZE - 1);
-            wake.len = PM_PAGE_SIZE;
-            ioctl(uffd, UFFDIO_WAKE, &wake);
         }
     }
 };

@@ -114,11 +114,14 @@ bool Swapchain::AcquireNextImage() {
     case vk::Result::eSuccess:
         break;
     case vk::Result::eSuboptimalKHR:
+        // Image was still acquired: present it normally and recreate after Present().
+        needs_recreation = true;
+        return true;
     case vk::Result::eErrorSurfaceLostKHR:
     case vk::Result::eErrorOutOfDateKHR:
     case vk::Result::eErrorUnknown:
         needs_recreation = true;
-        break;
+        return false;
     default:
         LOG_CRITICAL(Render_Vulkan, "Swapchain acquire returned unknown result {}",
                      vk::to_string(result));
@@ -126,7 +129,7 @@ bool Swapchain::AcquireNextImage() {
         break;
     }
 
-    return !needs_recreation;
+    return true;
 }
 
 bool Swapchain::Present() {

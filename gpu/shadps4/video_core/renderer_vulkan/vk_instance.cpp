@@ -323,10 +323,23 @@ bool Instance::CreateDevice() {
 
     // Optional
     maintenance_5 = add_extension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
-    pipeline_binaries = PipelineBinaryCacheRequested() && maintenance_5 &&
+    // On Mesa RADV (25.1+), VK_KHR_pipeline_binary triggers StartOnDemand() which skips
+    // loading cached SPIR-V from Storage::DataBase, forcing a full GCN->SPIR-V recompile on
+    // every launch while duplicating Mesa's own ACO disk cache. Default off on RADV unless
+    // explicitly forced via GOW3_PIPELINE_BINARIES=force.
+    const char* pb_env = std::getenv("GOW3_PIPELINE_BINARIES");
+    const bool allow_pb = driver_id != vk::DriverId::eMesaRadv
+                              ? PipelineBinaryCacheRequested()
+                              : (pb_env && std::strcmp(pb_env, "force") == 0);
+    pipeline_binaries = allow_pb && maintenance_5 &&
         feature_chain.get<vk::PhysicalDeviceMaintenance5FeaturesKHR>().maintenance5 &&
         feature_chain.get<vk::PhysicalDevicePipelineBinaryFeaturesKHR>().pipelineBinaries &&
         add_extension(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
+    bool pipeline_executable_properties = false;
+    if (const char* fsr4_stats = std::getenv("GOW3_FSR4_STATS"); fsr4_stats && fsr4_stats[0] == '1') {
+        pipeline_executable_properties =
+            add_extension(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+    }
     maintenance_8 = add_extension(VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
     attachment_feedback_loop = add_extension(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
     if (attachment_feedback_loop) {
@@ -624,6 +637,9 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE{
             .shaderMixedFloatDotProductFloat16AccFloat32 = true,
         },
+        vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR{
+            .pipelineExecutableInfo = true,
+        },
     };
 
     if (!custom_border_color) {
@@ -684,6 +700,9 @@ bool Instance::CreateDevice() {
     if (!mixed_float_dot_product) {
         device_chain.unlink<vk::PhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE>();
     }
+    if (!pipeline_executable_properties) {
+        device_chain.unlink<vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>();
+    }
 
     auto [device_result, dev] = physical_device.createDeviceUnique(device_chain.get());
     if (device_result != vk::Result::eSuccess) {
@@ -743,8 +762,11 @@ void Instance::CreateAllocator() {
         .vkGetDeviceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr,
     };
 
+    const VmaAllocatorCreateFlags vma_flags =
+        VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT |
+        (supports_memory_budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0);
     const VmaAllocatorCreateInfo allocator_info = {
-        .flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT,
+        .flags = vma_flags,
         .physicalDevice = physical_device,
         .device = *device,
         .pVulkanFunctions = &functions,

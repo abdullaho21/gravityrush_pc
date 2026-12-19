@@ -4,6 +4,9 @@
 extern "C" long long runtime_pad_frame_index(void);
 #include "gow3_time_trace.h"
 #include <algorithm>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <cmath>
 #include <vector>
 #include <chrono>
@@ -690,6 +693,9 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
 
     Common::SetCurrentThreadName("shadPS4:PresentThread");
     Common::SetCurrentThreadRealtime(vblank_period);
+#ifdef __linux__
+    prctl(PR_SET_TIMERSLACK, 1ul, 0ul, 0ul, 0ul);
+#endif
 
     Common::AccurateTimer timer{vblank_period};
 

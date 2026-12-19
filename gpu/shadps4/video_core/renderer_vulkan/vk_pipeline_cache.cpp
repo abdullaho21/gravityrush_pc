@@ -1172,6 +1172,14 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
     if (vs_info && sel.fetch_shader && !instance.IsVertexInputDynamicState()) {
         // Without vertex input dynamic state, the pipeline needs to specialize on format.
         // Stride will still be handled outside the pipeline using dynamic state.
+        sigjmp_buf recover;
+        if (sel.worker) {
+            if (sigsetjmp(recover, 0)) {
+                sel.worker->failed = true;
+                return false;
+            }
+            runtime_fault_recover = &recover;
+        }
         u32 vertex_binding = 0;
         for (const auto& attrib : sel.fetch_shader->attributes) {
             const auto& buffer = attrib.GetSharp(*vs_info);
@@ -1180,6 +1188,9 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
                        MaxVertexBufferCount);
             key.vertex_buffer_formats[vertex_binding++] =
                 Vulkan::LiverpoolToVK::SurfaceFormat(buffer.GetDataFmt(), buffer.GetNumberFmt());
+        }
+        if (sel.worker) {
+            runtime_fault_recover = nullptr;
         }
     }
 
